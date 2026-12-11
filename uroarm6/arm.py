@@ -1,4 +1,5 @@
 import sys
+import csv
 import time
 import math
 import numpy as np
@@ -133,6 +134,25 @@ MIN_CALIB_POINTS = 6
 # How far off target a Z-search point may still be when it has hit the Z_MIN
 # floor and cannot go any lower, and still be used. Past this it is skipped.
 Z_SEARCH_FLOOR_TOL = 8.0
+
+# What each reason a calibration station gets skipped for means, and what to
+# do about it - written next to every skipped station in
+# data/calibrate-xy-stations.csv. From the 2026-11-15 run's data: every
+# station that failed lay outside the triangle of table markers 0-2 on the arm
+# side (the table plane is extrapolated there, so the height reading drifts),
+# and the -45 deg row and the innermost +45 deg one sit on the sorting boxes.
+CALIB_FAILURE_HELP = {
+    'marker': ('グリッパーのマーカーが読めない',
+               'マーカー3・4番がカメラに映っているか確認する（ケーブル・箱・手で隠れていないか、'
+               'はがれていないか）。照明の反射で白飛びしていないかも確認'),
+    'converge': ('高さが合わない（20回試しても収束しない）',
+                 '机のマーカー0〜2の三角形の外（アーム寄り）で起きやすい。マーカー1・2をマットの'
+                 'アーム側の角に寄せて三角形を広げ、Resetで平面を測り直す。マーカー0〜2が'
+                 '浮いたり動いたりしていないかも確認'),
+    'floor': ('一番下まで下げても高さが合わない',
+              '箱などの上に当たっていないか確認し、測定エリアから箱をどける。机のマーカー0〜2が'
+              '浮いていないか、平面がずれていればResetで測り直す'),
+}
 
 # Sorting colors -> one physical box each. Shapes only filter detection; the
 # box a work is dropped into is always chosen by its color.
@@ -695,6 +715,9 @@ def calibrate_xy():
     move_time = 1
 
     leans = []
+    # every station's outcome, for the log written after the tour - the console
+    # scrolls away, and "why did it fail" needs to be answerable afterwards
+    stations = []
 
     for _ in range(num_trial):
         for row in calib_stations():
@@ -715,6 +738,7 @@ def calibrate_xy():
                     yield
                 tcp_height = np.nan
                 converged = False
+                reason = None        # why this station is skipped, if it is
 
                 for trial in range(20):
                     # Wait for a fresh reading, but not forever - see
@@ -731,6 +755,7 @@ def calibrate_xy():
                               f'x:{arm_x:.1f} y:{arm_y:.1f} within '
                               f'{MARKER_WAIT_SEC:.0f}s - are the gripper '
                               f'markers (3+) in view?')
+                        reason = 'marker'
                         break
 
                     diff = tcp_height - PLACE_Z
@@ -753,6 +778,8 @@ def calibrate_xy():
                         print(f'calibrate_xy: at the Z floor ({Z_MIN}) with the gripper '
                               f'still {diff:.1f}mm above target - '
                               + ('accepting it' if converged else 'giving up on this point'))
+                        if not converged:
+                            reason = 'floor'
                         break
 
                     arm_z = new_z
@@ -767,6 +794,7 @@ def calibrate_xy():
                     print(f'calibrate_xy: Z search did not converge at '
                           f'x:{arm_x:.1f} y:{arm_y:.1f} after 20 trials - '
                           f'check the plane markers (0-2) are steady and in view')
+                    reason = 'converge'
 
                 # Only record a sample the search actually settled on, and
                 # only while the gripper is still visible: get_tcp() returns
@@ -784,9 +812,14 @@ def calibrate_xy():
                     print(f'calibrate_xy: skipping the sample at '
                           f'x:{arm_x:.1f} y:{arm_y:.1f}'
                           + (' (gripper markers not visible)' if tcp_scr is None else ''))
+                    if tcp_scr is None or reason is None:
+                        reason = 'marker'
+                    stations.append((arm_x, arm_y, lean, reason, arm_z))
                     for _ in move_xyz(arm_x, arm_y, LIFT_Z, move_time, r2=r2):
                         yield
                     continue
+
+                stations.append((arm_x, arm_y, lean, 'ok', arm_z))
 
                 print(f'move z end:{tcp_height:.1f}')
 
@@ -806,6 +839,28 @@ def calibrate_xy():
 
     for _ in move_to_ready():
         yield
+
+    # Which stations made it and why the others did not, written every run -
+    # success or not - so a failure can be read afterwards instead of
+    # scrolling back through the console. data/*.csv is not committed.
+    skipped = {}
+    for *_, result, _z in stations:
+        if result != 'ok':
+            skipped[result] = skipped.get(result, 0) + 1
+    # Each skipped station also says what to do about it. Written as UTF-8
+    # with a BOM so Excel shows the Japanese instead of mojibake.
+    try:
+        with open('data/calibrate-xy-stations.csv', 'w', encoding='utf-8-sig', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['run', 'arm-x', 'arm-y', 'lean', 'result', 'last-z', '理由', '対処'])
+            for x, y, lean, result, z in stations:
+                label, fix = CALIB_FAILURE_HELP.get(result, ('', ''))
+                w.writerow([run_no, f'{x:.1f}', f'{y:.1f}', f'{lean:.0f}', result, f'{z:.1f}',
+                            label, fix])
+    except OSError as e:
+        print(f'calibrate_xy: could not write the station log: {e}')
+    print(f'calibrate_xy: run #{run_no} stations - '
+          f'{sum(1 for s in stations if s[3] == "ok")} used, skipped: {skipped or "none"}')
 
     # The near (vertical) samples feed the straight-line fit exactly as before
     # the far stations existed; the far (leaned) ones only feed the homography.
@@ -832,10 +887,14 @@ def calibrate_xy():
               f'(0-2) and the gripper markers (3+) are all steady and in view, then run '
               f'キャリブレーション again.')
         print(f'calibrate_xy: run #{run_no} abandoned')
-        # No popup on this path: the completion box below is the only one, and
-        # this run did NOT complete - it left the old calibration in place.
-        set_state(f'キャリブレーション中止: 使えたサンプルが{len(screen_coordinates)}件だけです'
-                  f'（{MIN_CALIB_POINTS}件以上必要）- 較正は変更していません')
+        # The details go in the status line and data/calibrate-xy-stations.csv;
+        # the box itself just says it failed, like the 完了 one just says that.
+        why = {'marker': 'マーカー読めず', 'converge': '高さが合わず', 'floor': '下げきれず'}
+        detail = ' / '.join(f'{why.get(k, k)} {n}点' for k, n in skipped.items())
+        set_state(f'キャリブレーション失敗: 使えたのは{len(screen_coordinates)}点'
+                  f'（{MIN_CALIB_POINTS}点以上必要）' + (f' - {detail}' if detail else '')
+                  + ' - 較正は変更していません')
+        sg.popup('キャリブレーション失敗', title='キャリブレーション', keep_on_top=True)
         return
 
     if len(screen_coordinates) < total:

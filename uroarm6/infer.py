@@ -63,7 +63,10 @@ def infer_img(img_que: Queue, result_que: Queue):
             for box in boxes:
 
                 class_id = int(box.cls[0])
-                name = model.names[class_id]
+                # 古いモデル(contest.pt や以前の best.pt)はクラス名が "ragby"、
+                # GUI と arm.py は "rugby" で指定する。綴りが食い違うとラグビー
+                # だけ一切一致しなくなるので、どちらのモデルでも "rugby" に揃える。
+                name = model.names[class_id].replace('_ragby', '_rugby')
                 confidence = float(box.conf[0])
 
                 # print(
